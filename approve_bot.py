@@ -348,7 +348,11 @@ def main(argv):
     elif cmd == "check":
         print("인스타 계정:", ig_account(env)[1])
     elif cmd == "send":
-        print("보낸 릴스:", send_new(env, load_state()))
+        try:
+            print("보낸 릴스:", send_new(env, load_state()))
+        except Exception as e:  # 작업 스케줄러로 창 없이 도니, 실패는 텔레그램으로 알린다
+            say(env, f"{TAG} 새 릴스 보내기 실패 ❌\n{e}")
+            raise
     elif cmd == "poll":
         poll(env, argv[2] if len(argv) > 2 else ".")
     else:
