@@ -1,7 +1,7 @@
 name: 하루 기록
 on:
   schedule:
-    - cron: "0 12 * * *"   # 매일 21:00 (한국시간)
+    - cron: "13 12 * * *"   # 매일 21:13 (한국시간), 정각을 피함
   workflow_dispatch:
 concurrency:
   group: poll   # 승인 확인과 같은 묶음 — 동시에 커밋하지 않게
