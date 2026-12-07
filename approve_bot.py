@@ -183,6 +183,23 @@ def post_reel(env, video_url, cover_url, caption, tries=60, delay=5):
 
 # ---------- 공개 주소 (인스타는 공개 URL 의 영상만 받는다) ----------
 def host(env, local, repo_path, tries=48):
+    return wait_public(upload(env, local, repo_path), tries)
+
+
+def wait_public(public, tries=48):
+    for _ in range(tries):  # Pages 반영까지 보통 30초~2분, 붐비면 더
+        try:
+            with _urlopen(urllib.request.Request(public, method="HEAD"), timeout=15) as r:
+                if r.status == 200:
+                    return public
+        except Exception:
+            pass
+        time.sleep(5)
+    raise RuntimeError(f"공개 주소가 열리지 않음(다음 실행 때 다시 기다려요, 다시 올리지는 않아요): {public}")
+
+
+def upload(env, local, repo_path):
+    """gugak-media 에 올리고 공개 주소를 돌려준다(열릴 때까지 기다리지는 않음)."""
     token = env.get("MEDIA_TOKEN") or env.get("GITHUB_TOKEN") or env.get("GH_TOKEN")
     if not token:
         raise RuntimeError("MEDIA_TOKEN 이 ascii.env 에 없음")
@@ -200,23 +217,24 @@ def host(env, local, repo_path, tries=48):
     except urllib.error.HTTPError as e:
         if e.code not in (422, 502, 504):  # 422=이미 있음, 502/504=큰 파일은 응답만 늦는 일이 있음
             raise RuntimeError(f"GitHub 업로드 실패 HTTP {e.code}")
-    public = f"https://{owner}.github.io/{name}/{repo_path}"
-    for _ in range(tries):  # Pages 반영까지 보통 30초~2분
-        try:
-            with _urlopen(urllib.request.Request(public, method="HEAD"), timeout=15) as r:
-                if r.status == 200:
-                    return public
-        except Exception:
-            pass
-        time.sleep(5)
-    raise RuntimeError(f"공개 주소가 열리지 않음: {public}")
+    return f"https://{owner}.github.io/{name}/{repo_path}"
+
+
+_BOT_TOKEN = []
 
 
 def _gh_head(env):
-    token = env.get("MEDIA_TOKEN")
-    if not token:
-        raise RuntimeError("MEDIA_TOKEN 이 ascii.env 에 없음")
-    return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+    """ascii-bot 저장소용. MEDIA_TOKEN 은 gugak-media 전용이라, 이 PC의 GitHub CLI 로그인 권한을 빌린다."""
+    if not _BOT_TOKEN:
+        import subprocess
+        gh = r"C:\Program Files\GitHub CLI\gh.exe"
+        r = subprocess.run([gh if os.path.exists(gh) else "gh", "auth", "token"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode != 0 or not r.stdout.strip():
+            raise RuntimeError("GitHub CLI 로그인이 필요해요 (gh auth login)")
+        _BOT_TOKEN.append(r.stdout.strip())
+    return {"Authorization": f"Bearer {_BOT_TOKEN[0]}", "Accept": "application/vnd.github+json",
             "User-Agent": "ascii-art-insta"}
 
 
@@ -290,13 +308,18 @@ def buttons(name):
 def send_new(env, st):
     sent = 0
     for name in ready_posts():
-        if name in st["posts"]:
+        p = st["posts"].get(name)
+        if p and p.get("status") != "hosting":
             continue
         d = os.path.join(OUT, name)
         cap = caption_of(name)
-        stamp = time.strftime("%Y%m%d%H%M")  # 승인은 클라우드에서 하므로 공개 주소를 먼저 만든다
-        video = host(env, os.path.join(d, "reel.mp4"), f"ascii/{name}-{stamp}/reel.mp4")
-        cover = host(env, os.path.join(d, "cover.png"), f"ascii/{name}-{stamp}/cover.png")
+        if not p:  # 승인은 클라우드에서 하므로 공개 주소를 먼저 만든다 — 한 번만 올리고 주소를 기억
+            stamp = time.strftime("%Y%m%d%H%M")
+            p = st["posts"][name] = {"status": "hosting",
+                                     "video_url": upload(env, os.path.join(d, "reel.mp4"), f"ascii/{name}-{stamp}/reel.mp4"),
+                                     "cover_url": upload(env, os.path.join(d, "cover.png"), f"ascii/{name}-{stamp}/cover.png")}
+            save_state(st)
+        video, cover = wait_public(p["video_url"], tries=120), wait_public(p["cover_url"], tries=60)
         put_record(env, name, {"name": name, "status": "sent", "sent_at": time.strftime("%Y-%m-%d %H:%M"),
                                "video_url": video, "cover_url": cover, "caption": cap})
         with open(os.path.join(d, "reel.mp4"), "rb") as f:
@@ -580,8 +603,8 @@ def render_gifts(env, tool=None, out_root=None):
             res = _read(os.path.join(out, "done.json"), {"ok": False, "error": "done.json 없음"})
             if res.get("ok"):
                 stamp = time.strftime("%Y%m%d%H%M")
-                res["video_url"] = host(env, os.path.join(out, "reel.mp4"), f"ascii/gift/{cid}-{stamp}/reel.mp4")
-                res["cover_url"] = host(env, os.path.join(out, "cover.png"), f"ascii/gift/{cid}-{stamp}/cover.png")
+                res["video_url"] = upload(env, os.path.join(out, "reel.mp4"), f"ascii/gift/{cid}-{stamp}/reel.mp4")
+                res["cover_url"] = upload(env, os.path.join(out, "cover.png"), f"ascii/gift/{cid}-{stamp}/cover.png")
         except Exception as e:
             res = {"ok": False, "error": str(e)[:300]}
         put_record(env, cid + ".render", res, folder="gifts")
