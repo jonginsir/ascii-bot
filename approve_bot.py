@@ -212,15 +212,42 @@ def host(env, local, repo_path, tries=48):
     raise RuntimeError(f"공개 주소가 열리지 않음: {public}")
 
 
-def put_record(env, name, rec):
-    """게시 기록을 ascii-bot 저장소 posts/이름.json 에 쓴다 (클라우드 poll 이 읽음)."""
+def _gh_head(env):
     token = env.get("MEDIA_TOKEN")
     if not token:
         raise RuntimeError("MEDIA_TOKEN 이 ascii.env 에 없음")
-    url = f"https://api.github.com/repos/{BOT_REPO}/contents/posts/{name}.json"
-    head = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+    return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
             "User-Agent": "ascii-art-insta"}
-    body = {"message": f"보냄 {name}",
+
+
+def gh_get_json(env, path):
+    """ascii-bot 저장소의 JSON 파일(없으면 None). 디렉터리면 목록."""
+    url = f"https://api.github.com/repos/{BOT_REPO}/contents/{path}"
+    try:
+        with _urlopen(urllib.request.Request(url, headers=_gh_head(env)), timeout=30) as r:
+            d = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise RuntimeError(f"ascii-bot 읽기 실패 HTTP {e.code}")
+    if isinstance(d, list):
+        return d
+    return json.loads(base64.b64decode(d["content"]).decode())
+
+
+def wake_cloud(env):
+    """PC가 켜져 있을 때 클라우드 승인 확인을 바로 깨운다 (GitHub 예약 실행이 늦거나 빠질 때 대비)."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{BOT_REPO}/actions/workflows/poll.yml/dispatches",
+                                 data=b'{"ref":"main"}', method="POST", headers=_gh_head(env))
+    with _urlopen(req, timeout=30):
+        pass
+
+
+def put_record(env, name, rec, folder="posts"):
+    """기록을 ascii-bot 저장소 <folder>/이름.json 에 쓴다 (클라우드 poll 이 읽음)."""
+    url = f"https://api.github.com/repos/{BOT_REPO}/contents/{folder}/{name}.json"
+    head = _gh_head(env)
+    body = {"message": f"{folder} {name}",
             "content": base64.b64encode(json.dumps(rec, ensure_ascii=False, indent=1).encode()).decode()}
     try:  # 다시 보내는 경우 덮어쓰려면 sha 가 필요
         with _urlopen(urllib.request.Request(url, headers=head), timeout=30) as r:
@@ -308,12 +335,15 @@ def handle(env, root, upd):
     if chat != str(env["TELEGRAM_CHAT_ID"]):
         return  # 형 채팅이 아니면 무시
     act, _, name = q.get("data", "").partition(":")
-    path = os.path.join(root, "posts", os.path.basename(name) + ".json")
-    post = _read(path, None)
     try:
         tg(env, "answerCallbackQuery", {"callback_query_id": q["id"]})
     except Exception:
         pass  # 몇 분 지난 버튼은 응답 기한이 지나 실패한다 — 무시
+    if act in ("mk", "sk", "gv"):
+        gift_button(env, root, act, name)
+        return
+    path = os.path.join(root, "posts", os.path.basename(name) + ".json")
+    post = _read(path, None)
     if not post:
         say(env, f"{TAG} {name}: 모르는 릴스예요.")
         return
@@ -348,6 +378,216 @@ def poll(env, root):
         _write(spath, st)  # 처리 전에 남겨서, 도중에 죽어도 같은 버튼을 두 번 처리하지 않게
         handle(env, root, u)
     print("처리한 업데이트:", len(ups))
+    for step in (scan_comments, check_receipts, announce_renders):
+        try:
+            step(env, root)
+        except Exception as e:  # 선물 쪽 실패가 게시 승인을 막지 않게
+            print(step.__name__, "실패:", e)
+
+
+# ---------- 댓글 선물: 댓글 단 사람에게 이름 나무 영상 (12-08 형 결정: 팔로우 조건 없음) ----------
+# 기록: 클라우드가 gifts/<댓글id>.json, PC가 gifts/<댓글id>.render.json (서로 다른 파일 — 커밋이 안 부딪히게)
+# 상태: new → asked([나무 만들기], 받기 DM 보냄) → sent([보내기]) / skipped
+REPLY_DAYS = 7      # 댓글 뒤 비공개 답장 가능 기간
+WINDOW_H = 24       # [받기] 누른 뒤 후속 메시지 가능 시간
+NAME_MAX = 20
+GIFT_PAYLOAD = "GIFT_GET"
+
+
+def clean_name(text):
+    """남이 쓴 댓글 → 글자·숫자·공백만, 20자 (렌더 명령에도 그대로 들어가므로 양쪽에서 거른다)."""
+    s = "".join(ch for ch in (text or "") if ch.isalnum() or ch == " ")
+    return " ".join(s.split())[:NAME_MAX].strip()
+
+
+def _ts(iso):  # 인스타 시각 "2026-12-07T15:08:42+0000" → 초
+    import datetime
+    return datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+
+
+def _gift_path(root, cid):
+    return os.path.join(root, "gifts", os.path.basename(cid) + ".json")
+
+
+def gift_buttons(cid):
+    return {"inline_keyboard": [[{"text": "🌱 나무 만들기", "callback_data": f"mk:{cid}"},
+                                 {"text": "건너뛰기", "callback_data": f"sk:{cid}"}]]}
+
+
+def scan_comments(env, root, now=None):
+    """클라우드: 우리 릴스의 새 댓글 → 기록 + 텔레그램 [나무 만들기]."""
+    tok = env["IG_ACCESS_TOKEN"]
+    ig, _ = ig_account(env)
+    now = now or time.time()
+    new = 0
+    for m in fb("GET", f"{ig}/media", {"fields": "id,permalink", "limit": 25, "access_token": tok}).get("data", []):
+        for c in fb("GET", f"{m['id']}/comments", {"fields": "id,text,username,from,timestamp", "limit": 50,
+                                                   "access_token": tok}).get("data", []):
+            who = c.get("from", {})
+            if who.get("id") == ig or os.path.exists(_gift_path(root, c["id"])):
+                continue  # 우리 계정 댓글, 이미 본 댓글
+            left = REPLY_DAYS - (now - _ts(c["timestamp"])) / 86400
+            if left <= 0:
+                continue
+            name = clean_name(c.get("text")) or clean_name(c.get("username"))
+            rec = {"comment_id": c["id"], "media_link": m.get("permalink"), "username": c.get("username"),
+                   "igsid": who.get("id"), "text": (c.get("text") or "")[:200], "name": name,
+                   "commented_at": c["timestamp"], "status": "new"}
+            _write(_gift_path(root, c["id"]), rec)
+            say(env, f"{TAG} 새 댓글 💬 @{rec['username']}: {rec['text'][:80]}\n"
+                     f"나무 이름: 「{name}」 · 답장 가능 {left:.0f}일 남음\n{rec['media_link']}",
+                reply_markup=gift_buttons(c["id"]), disable_web_page_preview=True)
+            new += 1
+    print("새 댓글:", new)
+
+
+def ig_send(env, recipient, message):
+    ig, _ = ig_account(env)
+    return fb("POST", f"{ig}/messages", {"recipient": json.dumps(recipient),
+                                          "message": json.dumps(message, ensure_ascii=False),
+                                          "access_token": env["IG_ACCESS_TOKEN"]})
+
+
+def gift_button(env, root, act, cid, now=None):
+    now = now or time.time()
+    path = _gift_path(root, cid)
+    g = _read(path, None)
+    if not g:
+        say(env, f"{TAG} 모르는 댓글이에요.")
+        return
+    who = f"@{g['username']} 「{g['name']}」"
+    if g["status"] in ("sent", "skipped"):
+        say(env, f"{TAG} {who}: 이미 처리했어요({g['status']}).")
+        return
+    if act == "sk":
+        g["status"] = "skipped"
+        _write(path, g)
+        say(env, f"{TAG} {who}: 건너뛰었어요.")
+    elif act == "mk":
+        if g["status"] != "new":
+            say(env, f"{TAG} {who}: 이미 만들기 요청했어요. 영상이 다 되면 [보내기]가 와요.")
+            return
+        if now - _ts(g["commented_at"]) > REPLY_DAYS * 86400:
+            say(env, f"{TAG} {who}: 댓글이 {REPLY_DAYS}일 지나 답장을 보낼 수 없어요.")
+            return
+        try:
+            ig_send(env, {"comment_id": cid}, {
+                "text": f"「{g['name']}」 나무가 자라고 있어요 🌱 다 자라면 여기로 보내 드릴게요. 받으려면 아래 [받기]를 눌러 주세요.",
+                "quick_replies": [{"content_type": "text", "title": "받기", "payload": GIFT_PAYLOAD}]})
+        except Exception as e:
+            say(env, f"{TAG} {who}: 받기 DM 실패 ❌\n{e}")
+            return
+        g.update(status="asked", asked_at=time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(now)))
+        _write(path, g)
+        say(env, f"{TAG} {who}: 받기 DM 보냈어요. PC에서 나무 영상을 만들기 시작해요(PC가 켜져 있어야 해요).")
+    elif act == "gv":
+        r = _read(os.path.join(root, "gifts", cid + ".render.json"), None)
+        if not r or not r.get("video_url"):
+            say(env, f"{TAG} {who}: 영상이 아직 없어요.")
+            return
+        if not g.get("got_at"):
+            say(env, f"{TAG} {who}: 아직 [받기]를 안 눌렀어요. 누르면 다시 [보내기]를 눌러 주세요.")
+            return
+        if now - _ts(g["got_at"]) > WINDOW_H * 3600:
+            say(env, f"{TAG} {who}: [받기] 뒤 {WINDOW_H}시간이 지나 보낼 수 없어요(메타 규정).")
+            return
+        try:
+            try:
+                ig_send(env, {"id": g["igsid"]}, {"attachment": {"type": "video", "payload": {"url": r["video_url"]}}})
+                tail = ""
+            except Exception as e:  # 영상 첨부가 안 되면 링크로
+                print("영상 첨부 실패, 링크로:", e)
+                tail = "\n" + r["video_url"]
+            ig_send(env, {"id": g["igsid"]}, {"text": f"「{g['name']}」 나무가 다 자랐어요 🌳 고마워요!{tail}"})
+        except Exception as e:
+            say(env, f"{TAG} {who}: 영상 보내기 실패 ❌\n{e}")
+            return
+        g.update(status="sent", sent_at=time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(now)))
+        _write(path, g)
+        say(env, f"{TAG} {who}: 나무 영상 보냈어요 ✅")
+
+
+def check_receipts(env, root):
+    """클라우드: [받기] 누른 사람 찾기 (대화에 '받기' 답장이 생겼는지)."""
+    ig, _ = ig_account(env)
+    gdir = os.path.join(root, "gifts")
+    for fn in sorted(os.listdir(gdir)) if os.path.isdir(gdir) else []:
+        if fn.endswith(".render.json") or not fn.endswith(".json"):
+            continue
+        g = _read(os.path.join(gdir, fn), {})
+        if g.get("status") != "asked" or g.get("got_at"):
+            continue
+        conv = fb("GET", f"{ig}/conversations", {"platform": "instagram", "user_id": g["igsid"],
+                                                  "fields": "messages.limit(20){from,message,created_time}",
+                                                  "access_token": env["IG_ACCESS_TOKEN"]}).get("data", [])
+        for c in conv:
+            for msg in c.get("messages", {}).get("data", []):
+                if msg.get("from", {}).get("id") == g["igsid"] and msg.get("message", "").strip() == "받기" \
+                        and _ts(msg["created_time"]) >= _ts(g["asked_at"]):
+                    g["got_at"] = msg["created_time"]
+        if g.get("got_at"):
+            _write(os.path.join(gdir, fn), g)
+            say(env, f"{TAG} @{g['username']} 「{g['name']}」: [받기]를 눌렀어요 👍 "
+                     f"{WINDOW_H}시간 안에 [보내기]를 눌러야 해요.")
+
+
+def announce_renders(env, root):
+    """클라우드: PC가 만든 영상(render.json)이 생겼는데 아직 안 알렸으면 [보내기] 버튼."""
+    gdir = os.path.join(root, "gifts")
+    for fn in sorted(os.listdir(gdir)) if os.path.isdir(gdir) else []:
+        if not fn.endswith(".render.json"):
+            continue
+        cid = fn[:-len(".render.json")]
+        g = _read(_gift_path(root, cid), {})
+        if g.get("status") != "asked" or g.get("render_announced"):
+            continue
+        r = _read(os.path.join(gdir, fn), {})
+        if r.get("ok"):
+            note = "[받기] 누름 ✅" if g.get("got_at") else "아직 [받기] 안 누름 — 누르면 보낼 수 있어요"
+            say(env, f"{TAG} @{g['username']} 「{g['name']}」 나무 영상 완성 🌳\n{r['video_url']}\n{note}",
+                reply_markup={"inline_keyboard": [[{"text": "📨 보내기", "callback_data": f"gv:{cid}"},
+                                                    {"text": "건너뛰기", "callback_data": f"sk:{cid}"}]]})
+        else:
+            say(env, f"{TAG} @{g['username']} 「{g['name']}」 나무 영상 만들기 실패 ❌\n{r.get('error', '')[:300]}")
+        g["render_announced"] = True
+        _write(_gift_path(root, cid), g)
+
+
+def render_gifts(env, tool=None, out_root=None):
+    """PC: [나무 만들기] 된 댓글을 name_tree.py 로 렌더 → 공개 주소 → gifts/<id>.render.json."""
+    import subprocess
+    tool = tool or os.path.join(HERE, "tools", "name_tree.py")
+    out_root = out_root or os.path.join(HERE, "out_gift")
+    if not os.path.exists(tool):
+        return 0
+    done = 0
+    for item in gh_get_json(env, "gifts") or []:
+        fn = item["name"]
+        if fn.endswith(".render.json") or not fn.endswith(".json"):
+            continue
+        cid = fn[:-5]
+        out = os.path.join(out_root, os.path.basename(cid))
+        if os.path.exists(os.path.join(out, "reported")):
+            continue
+        g = gh_get_json(env, f"gifts/{fn}") or {}
+        if g.get("status") != "asked":
+            continue
+        os.makedirs(out, exist_ok=True)
+        name = clean_name(g.get("name"))
+        try:  # 인자 목록으로 넘긴다 (셸을 거치지 않음)
+            subprocess.run([sys.executable, tool, "--name", name, "--out", out + os.sep],
+                           cwd=HERE, timeout=1800, stdin=subprocess.DEVNULL, capture_output=True)
+            res = _read(os.path.join(out, "done.json"), {"ok": False, "error": "done.json 없음"})
+            if res.get("ok"):
+                stamp = time.strftime("%Y%m%d%H%M")
+                res["video_url"] = host(env, os.path.join(out, "reel.mp4"), f"ascii/gift/{cid}-{stamp}/reel.mp4")
+                res["cover_url"] = host(env, os.path.join(out, "cover.png"), f"ascii/gift/{cid}-{stamp}/cover.png")
+        except Exception as e:
+            res = {"ok": False, "error": str(e)[:300]}
+        put_record(env, cid + ".render", res, folder="gifts")
+        open(os.path.join(out, "reported"), "w").close()
+        done += 1
+    return done
 
 
 STATS_HEAD = "date,followers,follows,media,likes,comments,latest_likes,latest_comments,latest_link"
@@ -396,11 +636,16 @@ def main(argv):
     elif cmd == "check":
         print("인스타 계정:", ig_account(env)[1])
     elif cmd == "send":
+        for step, label in ((lambda: send_new(env, load_state()), "새 릴스 보내기"),
+                            (lambda: render_gifts(env), "나무 영상 만들기")):
+            try:
+                print(label, step())
+            except Exception as e:  # 작업 스케줄러로 창 없이 도니, 실패는 텔레그램으로 알린다
+                say(env, f"{TAG} {label} 실패 ❌\n{e}")
         try:
-            print("보낸 릴스:", send_new(env, load_state()))
-        except Exception as e:  # 작업 스케줄러로 창 없이 도니, 실패는 텔레그램으로 알린다
-            say(env, f"{TAG} 새 릴스 보내기 실패 ❌\n{e}")
-            raise
+            wake_cloud(env)
+        except Exception as e:
+            print("클라우드 깨우기 실패:", e)
     elif cmd == "poll":
         poll(env, argv[2] if len(argv) > 2 else ".")
     elif cmd == "stats":
