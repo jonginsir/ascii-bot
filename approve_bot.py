@@ -51,6 +51,19 @@ KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "IG_ACCESS_TOKEN", "IG_USERNAM
 urlopen = urllib.request.urlopen  # 테스트에서 바꿔 끼운다
 
 
+def _urlopen(req, timeout=60, tries=3):
+    """연결 단계 끊김(Connection reset 등)만 다시 시도 — 응답을 받은 HTTP 오류는 그대로 올린다."""
+    for i in range(tries):
+        try:
+            return urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError:
+            if i == tries - 1:
+                raise
+            time.sleep(3)
+
+
 def load_env(path=ENV_PATH):
     env = {}
     if not os.path.exists(path):  # 클라우드: Secrets 가 환경변수로 들어온다
@@ -104,7 +117,7 @@ def tg(env, method, params=None, files=None, timeout=60):
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=data,
                                  headers={"Content-Type": ctype})
     try:
-        with urlopen(req, timeout=timeout) as r:
+        with _urlopen(req, timeout=timeout) as r:
             body = json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         try:
@@ -127,7 +140,7 @@ def fb(method, path, params):
     req = urllib.request.Request(url + "?" + data.decode()) if method == "GET" else \
         urllib.request.Request(url, data=data, method="POST")
     try:
-        with urlopen(req, timeout=60) as r:
+        with _urlopen(req, timeout=60) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         try:
@@ -182,7 +195,7 @@ def host(env, local, repo_path, tries=48):
                                                         "Accept": "application/vnd.github+json",
                                                         "User-Agent": "ascii-art-insta"})
     try:
-        with urlopen(req, timeout=120):
+        with _urlopen(req, timeout=120):
             pass
     except urllib.error.HTTPError as e:
         if e.code not in (422, 502, 504):  # 422=이미 있음, 502/504=큰 파일은 응답만 늦는 일이 있음
@@ -190,7 +203,7 @@ def host(env, local, repo_path, tries=48):
     public = f"https://{owner}.github.io/{name}/{repo_path}"
     for _ in range(tries):  # Pages 반영까지 보통 30초~2분
         try:
-            with urlopen(urllib.request.Request(public, method="HEAD"), timeout=15) as r:
+            with _urlopen(urllib.request.Request(public, method="HEAD"), timeout=15) as r:
                 if r.status == 200:
                     return public
         except Exception:
@@ -210,13 +223,13 @@ def put_record(env, name, rec):
     body = {"message": f"보냄 {name}",
             "content": base64.b64encode(json.dumps(rec, ensure_ascii=False, indent=1).encode()).decode()}
     try:  # 다시 보내는 경우 덮어쓰려면 sha 가 필요
-        with urlopen(urllib.request.Request(url, headers=head), timeout=30) as r:
+        with _urlopen(urllib.request.Request(url, headers=head), timeout=30) as r:
             body["sha"] = json.loads(r.read().decode())["sha"]
     except urllib.error.HTTPError as e:
         if e.code != 404:
             raise RuntimeError(f"ascii-bot 기록 읽기 실패 HTTP {e.code}")
     try:
-        with urlopen(urllib.request.Request(url, data=json.dumps(body).encode(), method="PUT", headers=head),
+        with _urlopen(urllib.request.Request(url, data=json.dumps(body).encode(), method="PUT", headers=head),
                      timeout=60):
             pass
     except urllib.error.HTTPError as e:
