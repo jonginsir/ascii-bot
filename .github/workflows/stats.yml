@@ -1,0 +1,33 @@
+name: 하루 기록
+on:
+  schedule:
+    - cron: "0 12 * * *"   # 매일 21:00 (한국시간)
+  workflow_dispatch:
+concurrency:
+  group: poll   # 승인 확인과 같은 묶음 — 동시에 커밋하지 않게
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: 팔로워·좋아요·댓글 기록
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USERNAME: ${{ secrets.IG_USERNAME }}
+          PYTHONIOENCODING: utf-8
+        run: python3 approve_bot.py stats .
+      - name: 기록 저장
+        run: |
+          git config user.name "ascii-bot"
+          git config user.email "ascii-bot@users.noreply.github.com"
+          git add stats.csv
+          if ! git diff --cached --quiet; then
+            git commit -m "하루 기록"
+            for i in 1 2 3; do git pull --rebase && git push && break; sleep 5; done
+          fi

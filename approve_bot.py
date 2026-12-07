@@ -21,6 +21,7 @@
   python tools/approve_bot.py check    # 인스타 토큰이 어느 계정을 보는지 확인
   python tools/approve_bot.py send     # PC: out/ 의 아직 안 보낸 릴스를 보내기 (작업 스케줄러가 10분마다)
   python approve_bot.py poll <폴더>    # 클라우드: 버튼 확인·게시, <폴더>의 posts/·state.json 갱신
+  python approve_bot.py stats <폴더>   # 클라우드 매일 21시: 팔로워·좋아요·댓글 → <폴더>/stats.csv + 텔레그램 한 줄
 
 안전장치
   - TELEGRAM_CHAT_ID 가 아닌 곳에서 누른 버튼은 무시한다.
@@ -336,6 +337,40 @@ def poll(env, root):
     print("처리한 업데이트:", len(ups))
 
 
+STATS_HEAD = "date,followers,follows,media,likes,comments,latest_likes,latest_comments,latest_link"
+
+
+def stats(env, root, today=None):
+    """클라우드 매일 밤: 팔로워·좋아요·댓글을 root/stats.csv 에 한 줄 쌓고 텔레그램으로 한 줄 보고."""
+    tok = env["IG_ACCESS_TOKEN"]
+    ig, _ = ig_account(env)
+    me = fb("GET", ig, {"fields": "followers_count,follows_count,media_count", "access_token": tok})
+    media = fb("GET", f"{ig}/media", {"fields": "permalink,like_count,comments_count", "limit": 100,
+                                      "access_token": tok}).get("data", [])
+    latest = media[0] if media else {}
+    today = today or time.strftime("%Y-%m-%d", time.gmtime(time.time() + 9 * 3600))  # 한국 날짜
+    row = [today, me.get("followers_count", 0), me.get("follows_count", 0), me.get("media_count", 0),
+           sum(m.get("like_count", 0) for m in media), sum(m.get("comments_count", 0) for m in media),
+           latest.get("like_count", 0), latest.get("comments_count", 0), latest.get("permalink", "")]
+    path = os.path.join(root, "stats.csv")
+    lines = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            lines = [l.rstrip("\n") for l in f if l.strip()][1:]
+    lines = [l for l in lines if not l.startswith(today + ",")]  # 같은 날 다시 돌면 덮어쓰기
+    prev = int(lines[-1].split(",")[1]) if lines else None
+    lines.append(",".join(str(x) for x in row))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(STATS_HEAD + "\n" + "\n".join(lines) + "\n")
+    diff = "" if prev is None else f" ({row[1] - prev:+d})"
+    msg = (f"{TAG} {today[5:].replace('-', '/')} 팔로워 {row[1]}{diff} · 게시물 {row[3]} · "
+           f"전체 ♥{row[4]} 💬{row[5]}")
+    if latest:
+        msg += f"\n최근 릴스 ♥{row[6]} 💬{row[7]} {row[8]}"
+    say(env, msg, disable_web_page_preview=True)
+    print("기록:", row[:6])
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     env = load_env()
@@ -355,6 +390,8 @@ def main(argv):
             raise
     elif cmd == "poll":
         poll(env, argv[2] if len(argv) > 2 else ".")
+    elif cmd == "stats":
+        stats(env, argv[2] if len(argv) > 2 else ".")
     else:
         print(__doc__)
 
