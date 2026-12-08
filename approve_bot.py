@@ -211,13 +211,72 @@ def upload(env, local, repo_path):
                                  method="PUT", headers={"Authorization": f"Bearer {token}",
                                                         "Accept": "application/vnd.github+json",
                                                         "User-Agent": "ascii-art-insta"})
+    size = os.path.getsize(local)
     try:
         with _urlopen(req, timeout=120):
             pass
-    except urllib.error.HTTPError as e:
-        if e.code not in (422, 502, 504):  # 422=이미 있음, 502/504=큰 파일은 응답만 늦는 일이 있음
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
+        if getattr(e, "code", 0) not in (0, 422, 502, 504):  # 422=이미 있음, 502/504·끊김=실제로 들어갔는지 아래에서 확인
             raise RuntimeError(f"GitHub 업로드 실패 HTTP {e.code}")
+    if not _landed(token, repo, repo_path, size):  # 큰 파일은 응답 없이 버려지는 일이 있음(12-08 009b 46MB)
+        _git_upload(env, repo, local, repo_path)
+        if not _landed(token, repo, repo_path, size, tries=12):
+            raise RuntimeError(f"GitHub 업로드 실패: 올린 뒤에도 파일이 없음 {repo_path}")
     return f"https://{owner}.github.io/{name}/{repo_path}"
+
+
+def _landed(token, repo, repo_path, size, tries=6):
+    """저장소에 그 파일이 같은 크기로 있는지(몇 번 다시 봄)."""
+    url = f"https://api.github.com/repos/{repo}/contents/{repo_path}"
+    for i in range(tries):
+        req = urllib.request.Request(url, method="GET", headers={"Authorization": f"Bearer {token}",
+                                                                 "Accept": "application/vnd.github.object+json",
+                                                                 "User-Agent": "ascii-art-insta"})
+        try:
+            with _urlopen(req, timeout=30) as r:
+                if json.loads(r.read()).get("size") == size:
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+        if i < tries - 1:
+            time.sleep(10)
+    return False
+
+
+def _git_upload(env, repo, local, repo_path):
+    """contents API 가 못 받은 큰 파일을 git 으로 그 파일 하나만 올린다(얕은·부분 복제)."""
+    import shutil, subprocess, tempfile
+    gh = r"C:\Program Files\GitHub CLI\gh.exe"
+    helper = f'credential.helper=!"{gh if os.path.exists(gh) else "gh"}" auth git-credential'
+    run = lambda *a, **k: subprocess.run(["git", "-c", "credential.helper=", "-c", helper, *a], check=True,
+                                         capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=900,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **k)
+    tmp = tempfile.mkdtemp(prefix="ascii-up-")
+    try:
+        # --no-checkout 을 쓰면 색인이 비어 커밋이 나머지 파일을 모두 지움(12-08 시험에서 겪음) → 쓰지 않는다
+        run("clone", "-q", "--depth", "1", "--filter=blob:none", "--sparse",
+            f"https://github.com/{repo}.git", tmp)
+        dst = os.path.join(tmp, *repo_path.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(local, dst)
+        run("add", "--sparse", repo_path, cwd=tmp)
+        changed = run("diff", "--cached", "--name-status", "HEAD", cwd=tmp).stdout.splitlines()
+        if [c.split() for c in changed if c.strip()] != [["A", repo_path]]:  # 그 파일 하나 추가가 아니면 절대 올리지 않음
+            raise RuntimeError(f"git 업로드 중단: 바뀐 파일이 예상과 다름 {changed[:3]}")
+        run("-c", "user.name=jonginsir", "-c", "user.email=jonginsir@users.noreply.github.com",
+            "commit", "-q", "-m", f"ascii {repo_path}", cwd=tmp)
+        for _ in range(3):  # 그사이 다른 커밋이 끼면 받아서 다시
+            try:
+                run("push", "-q", "origin", "HEAD", cwd=tmp)
+                return
+            except subprocess.CalledProcessError:
+                run("pull", "-q", "--rebase", "origin", cwd=tmp)
+        raise RuntimeError("git push 3번 실패")
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"git 업로드 실패: {(e.stderr or '')[-300:]}")
+    finally:
+        shutil.rmtree(tmp, onerror=lambda f, q, _: (os.chmod(q, 0o666), f(q)))
 
 
 _BOT_TOKEN = []
@@ -315,9 +374,16 @@ def send_new(env, st):
         cap = caption_of(name)
         if not p:  # 승인은 클라우드에서 하므로 공개 주소를 먼저 만든다 — 한 번만 올리고 주소를 기억
             stamp = time.strftime("%Y%m%d%H%M")
-            p = st["posts"][name] = {"status": "hosting",
-                                     "video_url": upload(env, os.path.join(d, "reel.mp4"), f"ascii/{name}-{stamp}/reel.mp4"),
-                                     "cover_url": upload(env, os.path.join(d, "cover.png"), f"ascii/{name}-{stamp}/cover.png")}
+            try:
+                p = {"status": "hosting",
+                     "video_url": upload(env, os.path.join(d, "reel.mp4"), f"ascii/{name}-{stamp}/reel.mp4"),
+                     "cover_url": upload(env, os.path.join(d, "cover.png"), f"ascii/{name}-{stamp}/cover.png")}
+            except Exception as e:  # 한 번만 알리고 멈춤 — 다시 하려면 state.json 에서 이 이름을 지움
+                st["posts"][name] = {"status": "upload_failed", "error": str(e)[:300]}
+                save_state(st)
+                say(env, f"{TAG} {name} 영상 올리기 실패 ❌ (텔레그램 승인 요청은 안 보냈어요)\n{e}")
+                continue
+            st["posts"][name] = p
             save_state(st)
         video, cover = wait_public(p["video_url"], tries=120), wait_public(p["cover_url"], tries=60)
         put_record(env, name, {"name": name, "status": "sent", "sent_at": time.strftime("%Y-%m-%d %H:%M"),
